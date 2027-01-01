@@ -986,7 +986,7 @@ pub(crate) fn wait_with_browser_hook_cleanup<T>(
             if let Err(error) = &result {
                 let stopped_at = chrono::Utc::now().timestamp();
                 let completed = BROWSER_HOOK_RUNS
-                    .with(|runs| runs.take())
+                    .with(std::cell::RefCell::take)
                     .into_iter()
                     .map(|(mut run, started)| {
                         run.status = HookRunStatus::Stopped;
