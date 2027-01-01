@@ -9947,6 +9947,54 @@ async fn mcp_elicitation_reviewer_uses_active_reviewer_and_latest_runtime_policy
 }
 
 #[tokio::test]
+async fn browser_direct_call_expires_behind_the_session_refresh_permit() -> anyhow::Result<()> {
+    let (session, turn, events) = make_session_and_context_with_rx().await;
+    let desired = session
+        .latest_mcp_desired_state(None, turn.initial_environments.clone())
+        .await;
+    let mut input = session.build_mcp_runtime_input(
+        &desired,
+        crate::mcp::McpRuntimeProjection {
+            config: (*mcp_config_for_test(&desired.config)).clone(),
+            ready_selected_capability_roots: Vec::new(),
+            plugins_available: true,
+            selected_plugins: Default::default(),
+        },
+        None,
+    );
+    // Publish the real owner but no client. Dispatch would return a distinct
+    // missing-client error; a parked refresh must never reach that point.
+    let mut catalog = codex_mcp::ResolvedMcpCatalog::builder();
+    catalog.register(codex_mcp::McpServerRegistration::from_plugin(
+        "cua_repl".into(),
+        codex_mcp::McpPluginAttribution::new(
+            "unified-computer-use@openai-bundled".into(),
+            "Browser".into(),
+        ),
+        0,
+        serde_json::from_value(json!({"command": "unused-browser-test"}))?,
+    ));
+    Arc::make_mut(&mut input.config).mcp_server_catalog = catalog.build();
+    input.mcp_servers.clear();
+    session.services.mcp_runtime.replace(input).await;
+    let (thread, _) =
+        make_thread_for_session(Arc::clone(&session), &turn, events, SessionSource::Exec).await;
+    let _held = session.mcp_refresh.acquire("browser-regression").await?;
+    let call = thread.call_mcp_tool(
+        "cua_repl",
+        None,
+        "js",
+        Some(json!({"timeout_ms": 40})),
+        None,
+    );
+    let error = tokio::time::timeout(StdDuration::from_secs(2), call)
+        .await?
+        .expect_err("held refresh must expire before client dispatch");
+    assert!(error.to_string().contains("cua_repl/js"), "{error:#}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancelled_mcp_refresh_remains_pending() {
     let (session, _turn_context) = make_session_and_context().await;
     let session = Arc::new(session);

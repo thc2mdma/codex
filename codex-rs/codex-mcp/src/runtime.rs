@@ -1045,6 +1045,24 @@ impl McpRuntime {
         current.connections.read_resource(&key, params).await
     }
 
+    pub fn browser_call_deadline(
+        &self,
+        server: &str,
+        environment_id: Option<&str>,
+        tool: &str,
+        arguments: Option<&serde_json::Value>,
+        started: tokio::time::Instant,
+    ) -> crate::BrowserCallDeadline {
+        let current = self.current.load();
+        let Some(config) = &current.config else {
+            return Default::default();
+        };
+        let key = config
+            .mcp_server_catalog
+            .resolve_server_key(server, environment_id);
+        crate::BrowserCallDeadline::from_catalog(config, &key, tool, arguments).started_at(started)
+    }
+
     pub async fn latest_call_tool_without_attribution(
         &self,
         server: &str,
@@ -1052,6 +1070,26 @@ impl McpRuntime {
         tool: &str,
         arguments: Option<serde_json::Value>,
         meta: Option<serde_json::Value>,
+    ) -> anyhow::Result<CallToolResult> {
+        self.latest_call_tool_without_attribution_at(
+            server,
+            environment_id,
+            tool,
+            arguments,
+            meta,
+            tokio::time::Instant::now(),
+        )
+        .await
+    }
+
+    pub async fn latest_call_tool_without_attribution_at(
+        &self,
+        server: &str,
+        environment_id: Option<&str>,
+        tool: &str,
+        arguments: Option<serde_json::Value>,
+        meta: Option<serde_json::Value>,
+        started: tokio::time::Instant,
     ) -> anyhow::Result<CallToolResult> {
         let current = self.current.load_full();
         let server_key = current
@@ -1063,21 +1101,29 @@ impl McpRuntime {
                     .resolve_server_key(server, environment_id)
             })
             .ok_or_else(|| anyhow::anyhow!("unknown MCP server '{server}'"))?;
-        current.connections.validate_tool_call(&server_key, tool)?;
-        current
+        let deadline = current
             .connections
-            .wait_for_server_startup(&server_key)
-            .await;
-        current
-            .connections
-            .call_tool(
-                &server_key,
-                tool,
-                arguments,
-                meta,
-                /*requested_timeout*/ None,
-                /*wait_for_server*/ true,
-            )
+            .browser_deadline(&server_key, tool, arguments.as_ref(), None)
+            .started_at(started);
+        deadline
+            .run(async {
+                current.connections.validate_tool_call(&server_key, tool)?;
+                current
+                    .connections
+                    .wait_for_server_startup(&server_key)
+                    .await;
+                current
+                    .connections
+                    .call_tool(
+                        &server_key,
+                        tool,
+                        arguments,
+                        meta,
+                        /*requested_timeout*/ None,
+                        /*wait_for_server*/ true,
+                    )
+                    .await
+            })
             .await
     }
 
@@ -1113,72 +1159,82 @@ impl McpRuntime {
                 source_tool_namespace: None,
             });
         }
-        let attribution = if current
-            .connections
-            .wait_for_server_startup(server_key)
-            .await
-            && let Some(revisions) = current
-                .connections
-                .stable_catalog_revisions(
-                    /*required_servers*/ &[],
-                    /*required_plugins*/ &HashSet::new(),
-                )
-                .await
-        {
-            Self::binding_from_published_runtime(
-                Arc::clone(&current),
-                /*model*/ None,
-                /*required_servers*/ &[],
-                /*required_plugins*/ &HashSet::new(),
-            )
-            .await
-            .map(|binding| (revisions, binding))
-        } else {
-            current
-                .cached_binding
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .and_then(|cached| {
-                    Some((cached.catalog_revisions.clone(), cached.binding.upgrade()?))
+        let deadline = current.connections.browser_deadline(
+            server_key,
+            tool,
+            arguments.as_ref(),
+            requested_timeout,
+        );
+        deadline
+            .run(async {
+                let attribution = if current
+                    .connections
+                    .wait_for_server_startup(server_key)
+                    .await
+                    && let Some(revisions) = current
+                        .connections
+                        .stable_catalog_revisions(
+                            /*required_servers*/ &[],
+                            /*required_plugins*/ &HashSet::new(),
+                        )
+                        .await
+                {
+                    Self::binding_from_published_runtime(
+                        Arc::clone(&current),
+                        /*model*/ None,
+                        /*required_servers*/ &[],
+                        /*required_plugins*/ &HashSet::new(),
+                    )
+                    .await
+                    .map(|binding| (revisions, binding))
+                } else {
+                    current
+                        .cached_binding
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        .and_then(|cached| {
+                            Some((cached.catalog_revisions.clone(), cached.binding.upgrade()?))
+                        })
+                };
+                let result = current
+                    .connections
+                    .call_tool(
+                        server_key,
+                        tool,
+                        arguments,
+                        meta,
+                        requested_timeout,
+                        /*wait_for_server*/ true,
+                    )
+                    .await?;
+                // Host calls use live connections, unlike model calls pinned to a binding.
+                // Check after dispatch so a refresh before or during the call invalidates attribution.
+                // Revisions include client identity and increase on catalog changes. Reading them
+                // does not start servers or refresh catalogs; all catalogs matter for name collisions.
+                let namespace = if let Some((revisions, binding)) = attribution
+                    && current
+                        .connections
+                        .stable_catalog_revisions(
+                            /*required_servers*/ &[],
+                            /*required_plugins*/ &HashSet::new(),
+                        )
+                        .await
+                        .as_ref()
+                        == Some(&revisions)
+                {
+                    binding
+                        .tool_info(server_key, tool)
+                        .map(|info| info.callable_namespace.clone())
+                } else {
+                    None
+                };
+                Ok(McpToolCallResult {
+                    result,
+                    source_tool_namespace: namespace,
                 })
-        };
-        let result = current
-            .connections
-            .call_tool(
-                server_key,
-                tool,
-                arguments,
-                meta,
-                requested_timeout,
-                /*wait_for_server*/ true,
-            )
-            .await?;
-        // Host calls use live connections, unlike model calls pinned to a binding.
-        // Check after dispatch so a refresh before or during the call invalidates attribution.
-        // Revisions include client identity and increase on catalog changes. Reading them
-        // does not start servers or refresh catalogs; all catalogs matter for name collisions.
-        let namespace = if let Some((revisions, binding)) = attribution
-            && current
-                .connections
-                .stable_catalog_revisions(
-                    /*required_servers*/ &[],
-                    /*required_plugins*/ &HashSet::new(),
-                )
-                .await
-                .as_ref()
-                == Some(&revisions)
-        {
-            binding
-                .tool_info(server_key, tool)
-                .map(|info| info.callable_namespace.clone())
-        } else {
-            None
-        };
-        Ok(McpToolCallResult {
-            result,
-            source_tool_namespace: namespace,
-        })
+            })
+            .await
     }
 
     pub async fn latest_wait_for_server_ready(&self, server: &str, timeout: Duration) -> bool {
@@ -1595,6 +1651,88 @@ mod tests {
         assert!(!gate.wait().await);
     }
 
+    fn test_runtime(
+        connections: Arc<McpConnectionSet>,
+        config: McpConfig,
+    ) -> (McpRuntime, Arc<PublishedMcpRuntime>) {
+        let published = Arc::new(PublishedMcpRuntime {
+            startup_input: None,
+            connections,
+            config: Some(Arc::new(config)),
+            auth: None,
+            auth_token: None,
+            auth_manager: None,
+            auth_owner: None,
+            auth_generation: Arc::new(()),
+            plugins_available: false,
+            ready_selected_capability_roots: Vec::new(),
+            environment_selections: Arc::default(),
+            ready_environments: HashMap::new(),
+            cached_binding: Mutex::new(None),
+        });
+        let runtime = McpRuntime::empty(/*prefix_mcp_tool_names*/ true);
+        runtime.current.store(Arc::clone(&published));
+        (runtime, published)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_browser_host_entry_points_expire_while_startup_is_pending() {
+        let (connections, config, _startup, _release) =
+            crate::connection_manager::tests::pending_browser_connections().await;
+        let (runtime, _) = test_runtime(Arc::new(connections), config);
+        let arguments = Some(serde_json::json!({"timeout_ms": 40}));
+        let plain = runtime.latest_call_tool_without_attribution(
+            "cua_repl",
+            None,
+            "js",
+            arguments.clone(),
+            None,
+        );
+        let attributed = runtime.latest_call_tool(
+            "cua_repl",
+            "js",
+            None,
+            arguments,
+            None,
+            None,
+            McpToolStartup::Wait,
+        );
+        let (plain, attributed) = tokio::time::timeout(Duration::from_millis(80), async {
+            tokio::join!(plain, attributed)
+        })
+        .await
+        .expect("neither caller can wait for the suspended server beyond the deadline");
+        for error in [plain.err(), attributed.err()] {
+            let error = error.expect("blocked calls expire before dispatch");
+            assert!(error.to_string().contains("cua_repl/js"), "{error:#}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_browser_registration_uses_the_original_rpc_time() {
+        let (connections, config, mut startup, _release) =
+            crate::connection_manager::tests::pending_browser_connections().await;
+        let (runtime, _) = test_runtime(Arc::new(connections), config);
+        let received_at = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_millis(50)).await;
+        let error = runtime
+            .latest_call_tool_without_attribution_at(
+                "cua_repl",
+                None,
+                "js",
+                Some(serde_json::json!({"timeout_ms": 40})),
+                None,
+                received_at,
+            )
+            .await
+            .expect_err("late identity resolution must not renew the JS budget");
+        assert!(error.to_string().contains("cua_repl/js"), "{error:#}");
+        assert!(matches!(
+            startup.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
     #[tokio::test]
     async fn cached_bindings_follow_the_clients_catalog_revision() -> anyhow::Result<()> {
         let codex_home = tempfile::tempdir()?;
@@ -1620,23 +1758,7 @@ mod tests {
             crate::McpServerKey::unscoped(CODEX_APPS_MCP_SERVER_NAME),
             McpServerPermissions::Thread,
         );
-        let published = Arc::new(PublishedMcpRuntime {
-            startup_input: None,
-            connections: Arc::clone(&connections),
-            config: Some(Arc::new(config)),
-            auth: None,
-            auth_token: None,
-            auth_manager: None,
-            auth_owner: None,
-            auth_generation: Arc::new(()),
-            plugins_available: false,
-            ready_selected_capability_roots: Vec::new(),
-            environment_selections: Arc::default(),
-            ready_environments: HashMap::new(),
-            cached_binding: Mutex::new(None),
-        });
-        let runtime = McpRuntime::empty(/*prefix_mcp_tool_names*/ true);
-        runtime.current.store(Arc::clone(&published));
+        let (runtime, published) = test_runtime(Arc::clone(&connections), config);
         runtime
             .latest_call_tool_without_attribution(
                 CODEX_APPS_MCP_SERVER_NAME,

@@ -43,6 +43,7 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::error;
 
 type PendingInterruptQueue = Vec<(String, ConnectionRequestId)>;
@@ -124,6 +125,9 @@ pub(crate) struct ThreadState {
     goal_resume_lock: Arc<Mutex<()>>,
     pub(crate) pending_interrupts: PendingInterruptQueue,
     pub(crate) network_approvals: HashMap<String, PendingNetworkApproval>,
+    // The router supplies a distinct public ID for each environment's request.
+    pending_elicitations:
+        HashMap<(String, codex_protocol::mcp::RequestId), (RequestId, CancellationToken)>,
     // Turn termination cancels client requests before their callbacks have sent
     // serverRequest/resolved through the listener.
     pub(crate) response_tasks: tokio_util::task::TaskTracker,
@@ -155,6 +159,7 @@ impl Default for ThreadState {
             goal_resume_lock: Default::default(),
             pending_interrupts: Default::default(),
             network_approvals: HashMap::new(),
+            pending_elicitations: HashMap::new(),
             response_tasks: Default::default(),
             turn_summaries: HashMap::new(),
             last_started_turn_id: None,
@@ -175,6 +180,36 @@ impl Default for ThreadState {
 }
 
 impl ThreadState {
+    pub(crate) fn watch_elicitation(
+        &mut self,
+        key: (String, codex_protocol::mcp::RequestId),
+        client_id: RequestId,
+    ) -> CancellationToken {
+        let withdrawn = CancellationToken::new();
+        self.pending_elicitations
+            .insert(key, (client_id, withdrawn.clone()));
+        withdrawn
+    }
+
+    pub(crate) fn abandon_elicitation(&mut self, key: (String, codex_protocol::mcp::RequestId)) {
+        if let Some((_, withdrawn)) = self.pending_elicitations.remove(&key) {
+            withdrawn.cancel();
+        }
+    }
+
+    pub(crate) fn finish_elicitation(
+        &mut self,
+        key: (String, codex_protocol::mcp::RequestId),
+        client_id: &RequestId,
+    ) {
+        // A response from a superseded client request cannot retire a retry.
+        if let Entry::Occupied(entry) = self.pending_elicitations.entry(key)
+            && &entry.get().0 == client_id
+        {
+            entry.remove();
+        }
+    }
+
     /// Serializes goal edits, cold resume, and terminal cleanup for this exact state.
     pub(crate) async fn lock_goal_resume(state: &Mutex<Self>) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = Arc::clone(&state.lock().await.goal_resume_lock);
@@ -410,6 +445,30 @@ mod tests {
         pub(crate) async fn block_connection_registration(&self) -> impl Drop + '_ {
             self.state.lock().await
         }
+    }
+
+    #[test]
+    fn elicitation_abandonment_only_withdraws_the_matching_client_request() {
+        let mut state = ThreadState::default();
+        let key = |id: &str| {
+            (
+                "cua_repl".to_owned(),
+                codex_protocol::mcp::RequestId::String(id.to_owned()),
+            )
+        };
+        let expired = state.watch_elicitation(key("old"), RequestId::Integer(1));
+        let sibling = state.watch_elicitation(key("other"), RequestId::Integer(2));
+        state.abandon_elicitation(key("old"));
+        assert!(expired.is_cancelled());
+        assert!(!sibling.is_cancelled());
+        let replacement = state.watch_elicitation(key("old"), RequestId::Integer(3));
+        state.finish_elicitation(key("old"), &RequestId::Integer(1));
+        state.abandon_elicitation(key("old"));
+        assert!(replacement.is_cancelled());
+        state.finish_elicitation(key("other"), &RequestId::Integer(2));
+        state.abandon_elicitation(key("other"));
+        assert!(!sibling.is_cancelled());
+        assert!(state.pending_elicitations.is_empty());
     }
 
     #[tokio::test]

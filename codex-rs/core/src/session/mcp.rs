@@ -44,6 +44,12 @@ use codex_rmcp_client::Elicitation;
 use rmcp::model::ElicitationAction;
 use serde_json::Map;
 
+const BROWSER_APPROVAL_ID_PREFIX: &str = "codex-browser-approval-";
+
+fn browser_approval_id(id: &RequestId) -> bool {
+    matches!(id, RequestId::String(id) if id.starts_with(BROWSER_APPROVAL_ID_PREFIX))
+}
+
 const TOOL_SUGGESTION_ACTION_INSTALL: &str = "install";
 const TOOL_SUGGESTION_ACTION_KEY: &str = "suggest_type";
 const TOOL_SUGGESTION_TOOL_ID_KEY: &str = "tool_id";
@@ -843,6 +849,24 @@ impl Session {
             .clone()
     }
 
+    pub(crate) async fn request_browser_approval_elicitation(
+        &self,
+        turn_context: &TurnContext,
+        server_key: McpServerKey,
+        request: ElicitationRequest,
+    ) -> Option<ElicitationResponse> {
+        // The question ID in the schema identifies an answer. The transport ID
+        // identifies one wait, including retries of the same model call.
+        let id = format!("{BROWSER_APPROVAL_ID_PREFIX}{}", uuid::Uuid::new_v4());
+        self.request_mcp_server_elicitation(
+            turn_context,
+            server_key,
+            RequestId::String(id.into()),
+            request,
+        )
+        .await
+    }
+
     pub async fn request_mcp_server_elicitation(
         &self,
         turn_context: &TurnContext,
@@ -888,6 +912,7 @@ impl Session {
                 .invalidate_critical_path(&[IncompleteReason::UnattributedUserWait]);
         }
         let (tx_response, rx_response) = oneshot::channel();
+        let mut browser_prompt = None;
         let prev_entry = {
             let mut active = self.active_turn.lock().await;
             // A yielded cell can outlive its turn. A task-bound confirmation
@@ -900,12 +925,30 @@ impl Session {
             match active.as_mut() {
                 Some(at) => {
                     let mut ts = at.turn_state.lock().await;
+                    if browser_approval_id(&request_id)
+                        && let RequestId::String(id) = &request_id
+                    {
+                        browser_prompt = Some(ts.track_browser_approval(
+                            (server_name.clone(), request_id.clone()),
+                            &self.tx_event,
+                            Event {
+                                id: turn_context.sub_id.clone(),
+                                msg: EventMsg::ElicitationAbandoned(
+                                    codex_protocol::approvals::ElicitationAbandonedEvent {
+                                        server_name: server_name.clone(),
+                                        id: codex_protocol::mcp::RequestId::String(id.to_string()),
+                                    },
+                                ),
+                            },
+                        ));
+                    }
                     ts.insert_pending_elicitation(
                         server_name.clone(),
                         request_id.clone(),
                         tx_response,
                     )
                 }
+                None if browser_approval_id(&request_id) => return None,
                 None => None,
             }
         };
@@ -943,7 +986,13 @@ impl Session {
                     plugin_install_telemetry.tool_name.as_str(),
                 );
         }
-        rx_response.await.ok()
+        let response = rx_response.await.ok();
+        if response.is_some()
+            && let Some(prompt) = &mut browser_prompt
+        {
+            prompt.answered();
+        }
+        response
     }
 
     #[expect(
@@ -973,6 +1022,12 @@ impl Session {
             return Ok(());
         }
 
+        // Core owns this namespace. A late answer must never reach a backend
+        // or another approval, including after a turn change.
+        anyhow::ensure!(
+            !browser_approval_id(&id),
+            "browser approval is no longer pending"
+        );
         self.services
             .mcp_runtime
             .resolve_elicitation(server_name, id, response)

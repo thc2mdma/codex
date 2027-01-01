@@ -25,7 +25,7 @@ use codex_protocol::protocol::TokenUsage;
 #[derive(Default)]
 pub(crate) struct TurnState {
     pending_approvals: Arc<PendingApprovals>,
-    pending_elicitations: HashMap<(String, RequestId), oneshot::Sender<ElicitationResponse>>,
+    pending_elicitations: Arc<PendingElicitations>,
     pending_dynamic_tools: HashMap<String, oneshot::Sender<DynamicToolCallResult>>,
     pub(crate) tool_calls: u64,
     pub(crate) has_memory_citation: bool,
@@ -110,6 +110,39 @@ impl Drop for ApprovalPrompt<'_> {
     }
 }
 
+type PendingElicitations =
+    SyncMutex<HashMap<(String, RequestId), oneshot::Sender<ElicitationResponse>>>;
+
+/// A browser approval has a fresh transport ID even if the model reuses its
+/// call ID. On timeout remove only that wait from its original turn.
+pub(crate) struct BrowserApprovalPrompt<'a> {
+    pending: Weak<PendingElicitations>,
+    key: (String, RequestId),
+    events: &'a async_channel::Sender<Event>,
+    abandoned: Option<Event>,
+}
+
+impl BrowserApprovalPrompt<'_> {
+    pub(crate) fn answered(&mut self) {
+        self.abandoned = None;
+    }
+}
+
+impl Drop for BrowserApprovalPrompt<'_> {
+    fn drop(&mut self) {
+        if let Some(event) = self.abandoned.take() {
+            if let Some(pending) = self.pending.upgrade() {
+                pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&self.key);
+            }
+            // The session event channel is unbounded. This follows any published request.
+            let _ = self.events.try_send(event);
+        }
+    }
+}
+
 impl TurnState {
     pub(crate) fn track_prompt<'a>(
         &self,
@@ -168,7 +201,10 @@ impl TurnState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        self.pending_elicitations.clear();
+        self.pending_elicitations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.pending_dynamic_tools.clear();
     }
 
@@ -179,7 +215,23 @@ impl TurnState {
         tx: oneshot::Sender<ElicitationResponse>,
     ) -> Option<oneshot::Sender<ElicitationResponse>> {
         self.pending_elicitations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .insert((server_name, request_id), tx)
+    }
+
+    pub(crate) fn track_browser_approval<'a>(
+        &self,
+        key: (String, RequestId),
+        events: &'a async_channel::Sender<Event>,
+        abandoned: Event,
+    ) -> BrowserApprovalPrompt<'a> {
+        BrowserApprovalPrompt {
+            pending: Arc::downgrade(&self.pending_elicitations),
+            key,
+            events,
+            abandoned: Some(abandoned),
+        }
     }
 
     pub(crate) fn remove_pending_elicitation(
@@ -188,6 +240,8 @@ impl TurnState {
         request_id: &RequestId,
     ) -> Option<oneshot::Sender<ElicitationResponse>> {
         self.pending_elicitations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(&(server_name.to_string(), request_id.clone()))
     }
 

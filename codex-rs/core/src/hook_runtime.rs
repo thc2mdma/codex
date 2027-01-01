@@ -3,6 +3,8 @@ pub(crate) mod sampling;
 
 pub(crate) use executor::prepare_executor_hook_sources;
 
+use futures::FutureExt;
+use futures::future::Either;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -962,6 +964,49 @@ fn should_emit_hook_notification(run: &HookRunSummary) -> bool {
     !run.builtin && run.execution_mode == HookExecutionMode::Sync
 }
 
+// A browser tool may time out while a synchronous hook is awaiting a reply.
+// Only the current call's published hook notifications belong to this wait.
+tokio::task_local! {
+    static BROWSER_HOOK_RUNS: std::cell::RefCell<Vec<(HookRunSummary, tokio::time::Instant)>>;
+}
+
+pub(crate) fn wait_with_browser_hook_cleanup<T>(
+    deadline: codex_mcp::BrowserCallDeadline,
+    sess: &Arc<Session>,
+    turn: &Arc<TurnContext>,
+    operation: impl Future<Output = T>,
+) -> impl Future<Output = anyhow::Result<T>> {
+    if !deadline.is_bounded() {
+        return Either::Left(operation.map(Ok));
+    }
+    Either::Right(Box::pin(BROWSER_HOOK_RUNS.scope(
+        Default::default(),
+        async move {
+            let result = deadline.wait(operation).await;
+            if let Err(error) = &result {
+                let stopped_at = chrono::Utc::now().timestamp();
+                let completed = BROWSER_HOOK_RUNS
+                    .with(|runs| runs.take())
+                    .into_iter()
+                    .map(|(mut run, started)| {
+                        run.status = HookRunStatus::Stopped;
+                        run.status_message = Some(format!("{error:#}"));
+                        run.completed_at = Some(stopped_at);
+                        run.duration_ms =
+                            Some(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX));
+                        HookCompletedEvent {
+                            turn_id: Some(turn.sub_id.clone()),
+                            run,
+                        }
+                    })
+                    .collect();
+                report_hook_completions(sess, turn, completed).await;
+            }
+            result
+        },
+    )))
+}
+
 async fn emit_hook_started_events(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
@@ -971,6 +1016,9 @@ async fn emit_hook_started_events(
         .into_iter()
         .filter(should_emit_hook_notification)
     {
+        let tracked = BROWSER_HOOK_RUNS
+            .try_with(|_| (run.clone(), tokio::time::Instant::now()))
+            .ok();
         sess.send_event(
             turn_context,
             EventMsg::HookStarted(HookStartedEvent {
@@ -979,6 +1027,9 @@ async fn emit_hook_started_events(
             }),
         )
         .await;
+        if let Some(tracked) = tracked {
+            BROWSER_HOOK_RUNS.with(|runs| runs.borrow_mut().push(tracked));
+        }
     }
 }
 
@@ -1016,8 +1067,14 @@ async fn report_hook_completions(
         emit_hook_completed_metrics(turn_context, &completed);
         track_hook_completed_analytics(sess, turn_context, &completed);
         if should_emit_hook_notification(&completed.run) {
+            let tracked = BROWSER_HOOK_RUNS
+                .try_with(|_| completed.run.id.clone())
+                .ok();
             sess.send_event(turn_context, EventMsg::HookCompleted(completed))
                 .await;
+            if let Some(id) = tracked {
+                BROWSER_HOOK_RUNS.with(|runs| runs.borrow_mut().retain(|(run, _)| run.id != id));
+            }
         }
     }
 }

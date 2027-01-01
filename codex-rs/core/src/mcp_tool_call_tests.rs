@@ -2677,6 +2677,93 @@ fn accepted_elicitation_without_content_defaults_to_accept() {
 }
 
 #[tokio::test]
+async fn browser_approval_timeout_withdraws_only_its_own_form() {
+    let (session, mut turn, events) = make_session_and_context_with_rx().await;
+    let config = &mut Arc::get_mut(&mut turn).unwrap().config;
+    Arc::make_mut(config)
+        .features
+        .set_enabled(Feature::ToolCallMcpElicitation, true)
+        .unwrap();
+    *session.active_turn.lock().await = Some(ActiveTurn::default());
+    let paused = session.subscribe_elicitation_pause_state();
+
+    // Both environments expose the same server, tool and model-issued call ID.
+    let action = |environment: &str| ApprovalAction::McpToolCall {
+        id: "same-call".to_string(),
+        environment_id: environment.to_owned(),
+        server: "cua_repl".to_owned(),
+        server_key: McpServerKey::in_environment(environment, "cua_repl"),
+        tool_name: "js".to_owned(),
+        arguments: None,
+        connector_id: None,
+        connector_name: None,
+        connector_description: None,
+        connected_account_email: None,
+        tool_title: None,
+        tool_description: None,
+        annotations: None,
+        hook_tool_name: HookToolName::new("mcp__cua_repl__js"),
+        approval_policy: AskForApproval::OnRequest,
+        reviewer: ApprovalsReviewer::User,
+        approval_mode: AppToolApproval::Prompt,
+        allow_session_remember: false,
+        allow_persistent_approval: false,
+        prompt_permissions: None,
+    };
+    let ask = async |action: ApprovalAction| {
+        let session = Arc::clone(&session);
+        let turn = Arc::clone(&turn);
+        let mut prompt = Box::pin(async move {
+            request_mcp_tool_user_approval_inner(&session, &turn, "same-call", &action, false, true)
+                .await
+        });
+        let event = tokio::select! {
+            _ = &mut prompt => panic!("approval resolved without a response"),
+            event = events.recv() => event.unwrap(),
+        };
+        let EventMsg::ElicitationRequest(request) = event.msg else {
+            panic!("expected a browser approval form");
+        };
+        assert!(matches!(request.request, ElicitationRequest::Form { .. }));
+        (prompt, request.id, request.environment_id)
+    };
+    let (old, old_id, env_a) = ask(action("env-a")).await;
+    let (new, new_id, env_b) = ask(action("env-b")).await;
+    assert_eq!(env_a.as_deref(), Some("env-a"));
+    assert_eq!(env_b.as_deref(), Some("env-b"));
+    assert_ne!(old_id, new_id);
+
+    assert!(tokio::time::timeout(Duration::ZERO, old).await.is_err());
+    let EventMsg::ElicitationAbandoned(abandoned) = events.try_recv().unwrap().msg else {
+        panic!("expected withdrawal");
+    };
+    assert_eq!(abandoned.server_name, "cua_repl");
+    assert_eq!(abandoned.id, old_id);
+    assert!(*paused.borrow());
+    let answer = async |id| {
+        let codex_protocol::mcp::RequestId::String(id) = id else {
+            panic!("expected opaque approval id");
+        };
+        session
+            .resolve_elicitation(
+                "cua_repl".to_owned(),
+                rmcp::model::RequestId::String(id.into()),
+                ElicitationResponse {
+                    action: ElicitationAction::Accept,
+                    content: None,
+                    meta: None,
+                },
+            )
+            .await
+    };
+    assert!(answer(old_id).await.is_err());
+    answer(new_id).await.unwrap();
+    assert_eq!(new.await.decision, ReviewDecision::Approved);
+    assert!(!*paused.borrow());
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn dispatched_mcp_approval_with_closed_response_is_classified_as_approval() {
     use wiremock::matchers::method;
     use wiremock::matchers::path;
@@ -3201,6 +3288,7 @@ async fn approve_mode_skips_when_annotations_do_not_require_approval() {
         &McpServerKey::unscoped(&invocation.server),
         McpToolApprovalPolicy::for_server(AppToolApproval::Approve),
         turn_context.config.approvals_reviewer,
+        /*bounded_approval*/ false,
     )
     .await;
 
@@ -3287,6 +3375,7 @@ async fn guardian_mode_skips_auto_when_annotations_do_not_require_approval() {
         &McpServerKey::unscoped(&invocation.server),
         McpToolApprovalPolicy::for_server(AppToolApproval::Auto),
         turn_context.config.approvals_reviewer,
+        /*bounded_approval*/ false,
     )
     .await;
 
@@ -3357,6 +3446,7 @@ async fn permission_request_hook_allows_mcp_tool_call() {
             &McpServerKey::unscoped(&invocation.server),
             McpToolApprovalPolicy::for_server(AppToolApproval::Auto),
             turn_context.config.approvals_reviewer,
+            /*bounded_approval*/ false,
         ),
     )
     .await
@@ -3444,6 +3534,7 @@ async fn permission_request_hook_uses_hook_tool_name_without_metadata() {
             &McpServerKey::unscoped(&invocation.server),
             McpToolApprovalPolicy::for_server(AppToolApproval::Auto),
             turn_context.config.approvals_reviewer,
+            /*bounded_approval*/ false,
         ),
     )
     .await
@@ -3549,6 +3640,7 @@ async fn permission_request_hook_runs_after_remembered_mcp_approval() {
         &McpServerKey::unscoped(&invocation.server),
         McpToolApprovalPolicy::for_server(AppToolApproval::Auto),
         turn_context.config.approvals_reviewer,
+        /*bounded_approval*/ false,
     )
     .await;
 
@@ -3680,6 +3772,7 @@ async fn strict_auto_review_forces_guardian_for_mcp_policy_skip(
         &McpServerKey::unscoped(&invocation.server),
         McpToolApprovalPolicy::for_server(approval_mode),
         turn_context.config.approvals_reviewer,
+        /*bounded_approval*/ false,
     )
     .await;
 
@@ -3769,6 +3862,7 @@ async fn assert_mcp_user_approval_persistence(
                 &McpServerKey::unscoped(&invocation.server),
                 McpToolApprovalPolicy::for_server(AppToolApproval::Auto),
                 turn_context.config.approvals_reviewer,
+                /*bounded_approval*/ false,
             )
             .await
         }
@@ -3861,6 +3955,7 @@ async fn prompt_mode_waits_for_approval_when_annotations_do_not_require_approval
                 &McpServerKey::unscoped(&invocation.server),
                 McpToolApprovalPolicy::for_server(AppToolApproval::Prompt),
                 turn_context.config.approvals_reviewer,
+                /*bounded_approval*/ false,
             )
             .await
         })
@@ -3932,6 +4027,7 @@ async fn full_access_mode_skips_mcp_tool_approval_for_all_approval_modes() {
             &McpServerKey::unscoped(&invocation.server),
             McpToolApprovalPolicy::for_server(approval_mode),
             turn_context.config.approvals_reviewer,
+            /*bounded_approval*/ false,
         )
         .await;
 
@@ -4031,6 +4127,7 @@ async fn approve_mode_skips_guardian_in_every_permission_mode() {
             &McpServerKey::unscoped(&invocation.server),
             McpToolApprovalPolicy::for_server(AppToolApproval::Approve),
             turn_context.config.approvals_reviewer,
+            /*bounded_approval*/ false,
         )
         .await;
 

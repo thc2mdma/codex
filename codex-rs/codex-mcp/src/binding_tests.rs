@@ -62,15 +62,41 @@ async fn test_step(
     approval_mode: AppToolApproval,
     supports_sandbox_state_meta: bool,
 ) -> TestStep {
+    let client = Arc::new(
+        RmcpClient::new_in_process_client(Arc::new(TestInProcessTransportFactory))
+            .await
+            .expect("create in-process MCP client"),
+    );
+    test_step_with_client(
+        label,
+        approval_mode,
+        supports_sandbox_state_meta,
+        SERVER_NAME,
+        TOOL_NAME,
+        format!("{label}-plugin"),
+        client,
+    )
+    .await
+}
+
+async fn test_step_with_client(
+    label: &str,
+    approval_mode: AppToolApproval,
+    supports_sandbox_state_meta: bool,
+    server_name: &str,
+    tool_name: &str,
+    plugin_id: String,
+    client: Arc<RmcpClient>,
+) -> TestStep {
     let tool = ToolInfo {
-        server_key: McpServerKey::unscoped(SERVER_NAME),
+        server_key: McpServerKey::unscoped(server_name),
         supports_parallel_tool_calls: false,
         server_origin: None,
-        callable_name: TOOL_NAME.to_string(),
-        callable_namespace: SERVER_NAME.to_string(),
+        callable_name: tool_name.to_string(),
+        callable_namespace: server_name.to_string(),
         namespace_description: None,
         tool: Tool::new(
-            TOOL_NAME.to_string(),
+            tool_name.to_string(),
             format!("{label} catalog"),
             Arc::new(JsonObject::default()),
         ),
@@ -79,11 +105,6 @@ async fn test_step(
         connector_name: None,
         plugin_display_names: Vec::new(),
     };
-    let client = Arc::new(
-        RmcpClient::new_in_process_client(Arc::new(TestInProcessTransportFactory))
-            .await
-            .expect("create in-process MCP client"),
-    );
     let tool_catalog = Arc::new(ClientToolCatalog::new(
         vec![tool.clone()],
         /*meta*/ None,
@@ -111,7 +132,7 @@ async fn test_step(
     });
     let clients = Arc::new(McpBindingClients::new(
         HashMap::from([(
-            McpServerKey::unscoped(SERVER_NAME),
+            McpServerKey::unscoped(server_name),
             Arc::clone(&managed_client),
         )]),
         Vec::new(),
@@ -120,7 +141,7 @@ async fn test_step(
     let mut config = crate::mcp::tests::test_mcp_config(std::env::temp_dir());
     let mut catalog = config.mcp_server_catalog.to_builder();
     catalog.register(crate::McpServerRegistration::from_config(
-        SERVER_NAME.to_string(),
+        server_name.to_string(),
         serde_json::from_value(serde_json::json!({
             "url": format!("https://{label}.example"),
             "environment_id": format!("{label}-environment"),
@@ -150,7 +171,7 @@ async fn test_step(
     };
     config
         .server_permissions
-        .insert(McpServerKey::unscoped(SERVER_NAME), server_permissions);
+        .insert(McpServerKey::unscoped(server_name), server_permissions);
     config
         .environment_use_mxc
         .insert(format!("{label}-environment"), label == "new");
@@ -159,7 +180,7 @@ async fn test_step(
         snapshot: tool_catalog.read(Arc::new).await,
         metadata: McpServerMetadata {
             environment_id: format!("{label}-environment"),
-            server_key: McpServerKey::unscoped(SERVER_NAME),
+            server_key: McpServerKey::unscoped(server_name),
             pollutes_memory: label == "old",
             origin: Some(McpServerOrigin::StreamableHttp(format!(
                 "https://{label}.example"
@@ -168,10 +189,10 @@ async fn test_step(
             default_tools_approval_mode: Some(approval_mode),
             tool_approval_modes: HashMap::new(),
         },
-        plugin_id: Some(format!("{label}-plugin")),
+        plugin_id: Some(plugin_id),
         selected_plugin_server: label == "old",
     };
-    let calls = HashMap::from([(TOOL_NAME.to_string(), tool.clone().into())]);
+    let calls = HashMap::from([(tool_name.to_string(), tool.clone().into())]);
 
     TestStep {
         step: Arc::new(McpBinding::new(
@@ -181,9 +202,9 @@ async fn test_step(
             /*plugins_available*/ false,
             Arc::new(McpBindingCatalog {
                 tools: Arc::new([tool]),
-                calls: HashMap::from([(McpServerKey::unscoped(SERVER_NAME), calls)]),
+                calls: HashMap::from([(McpServerKey::unscoped(server_name), calls)]),
             }),
-            HashMap::from([(McpServerKey::unscoped(SERVER_NAME), source)]),
+            HashMap::from([(McpServerKey::unscoped(server_name), source)]),
         )),
         client,
         tool_catalog,
@@ -595,5 +616,209 @@ async fn sandbox_executable_requires_local_stdio_and_a_full_cli() -> anyhow::Res
         }
         assert_eq!(metadata, Some(expected_metadata));
     }
+    Ok(())
+}
+
+#[test]
+fn only_bundled_cua_js_uses_a_browser_deadline() {
+    use std::time::Duration;
+    let plugin = Some("unified-computer-use@openai-bundled");
+    let args = serde_json::json!({"timeout_ms": 12_000});
+    let budget = |plugin, server, tool, args| {
+        super::BrowserCallDeadline::new(plugin, server, tool, args, None, None)
+            .0
+            .map(|(_, limit)| limit)
+    };
+    assert_eq!(
+        budget(plugin, "cua_repl", "js", Some(&args)),
+        Some(Duration::from_secs(12))
+    );
+    assert_eq!(
+        budget(plugin, "cua_repl", "js", None),
+        Some(Duration::from_secs(30))
+    );
+    assert_eq!(budget(None, "cua_repl", "js", Some(&args)), None);
+    assert_eq!(
+        budget(Some("other@local"), "cua_repl", "js", Some(&args)),
+        None
+    );
+    assert_eq!(budget(plugin, "node_repl", "js", Some(&args)), None);
+    assert_eq!(budget(plugin, "cua_repl", "turn_ended", Some(&args)), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn approval_and_dispatch_share_one_browser_expiry() {
+    let args = serde_json::json!({"timeout_ms": 100});
+    let deadline = super::BrowserCallDeadline::new(
+        Some("unified-computer-use@openai-bundled"),
+        "cua_repl",
+        "js",
+        Some(&args),
+        None,
+        None,
+    );
+    let phase = || tokio::time::sleep(std::time::Duration::from_millis(60));
+    deadline
+        .wait(phase())
+        .await
+        .expect("approval within budget");
+    deadline
+        .wait(phase())
+        .await
+        .expect_err("dispatch has only 40ms remaining");
+    let expired = deadline
+        .wait(async { panic!("expired call must not dispatch") })
+        .await;
+    assert!(expired.is_err());
+}
+
+#[tokio::test]
+async fn browser_expiry_retires_only_its_pending_mcp_input() -> anyhow::Result<()> {
+    use codex_config::types::{AuthKeyringBackendKind, OAuthCredentialsStoreMode};
+    use codex_exec_server::Environment;
+    use codex_rmcp_client::{
+        ElicitationAction, ElicitationResponse, McpOAuthRefreshMode, McpProtocolMode,
+        StreamableHttpRedirectMode,
+    };
+    use rmcp::model::{
+        ClientCapabilities, ElicitationCapability, FormElicitationCapability, Implementation,
+        InitializeRequestParams, ProtocolVersion,
+    };
+    use serde_json::{Value, json};
+    use std::time::Duration;
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time::timeout;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(|request: &Request| {
+        let body = request.body_json::<Value>().expect("JSON-RPC");
+        let result = match body["method"].as_str() {
+            Some("server/discover") => json!({
+                "resultType": "complete", "supportedVersions": ["2026-07-28"],
+                "capabilities": {"tools": {}}, "ttlMs": 0, "cacheScope": "private",
+                "_meta": {"io.modelcontextprotocol/serverInfo": {"name":"browser-fixture","version":"1"}},
+            }),
+            Some("tools/call") if body["params"]["inputResponses"].is_null() => json!({
+                "resultType":"input_required", "requestState":"waiting",
+                "inputRequests": {"confirm":{"method":"elicitation/create","params":{
+                    "mode":"form", "message":"Confirm the fixture", "requestedSchema":{"type":"object","properties":{}}
+                }}}
+            }),
+            Some("tools/call") => {
+                assert_eq!(body["params"]["inputResponses"]["confirm"]["action"], "decline");
+                json!({"resultType":"complete","content":[{"type":"text","text":"declined"}]})
+            }
+            other => panic!("unexpected request {other:?}"),
+        };
+        ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0","id":body["id"],"result":result}))
+    }).mount(&server).await;
+    let client = RmcpClient::new_streamable_http_client_with_protocol_mode_and_redirect_mode(
+        "cua_repl",
+        &server.uri(),
+        None,
+        None,
+        None,
+        None,
+        OAuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::default(),
+        Environment::default_for_tests().get_http_client(),
+        None,
+        McpProtocolMode::V20260728,
+        StreamableHttpRedirectMode::Legacy,
+        McpOAuthRefreshMode::Legacy,
+        None,
+    )
+    .await?;
+    let (pending, mut replies) = mpsc::unbounded_channel();
+    let mut capabilities = ClientCapabilities::default();
+    capabilities.elicitation =
+        Some(ElicitationCapability::new().with_form(FormElicitationCapability::new()));
+    client
+        .initialize(
+            InitializeRequestParams::new(capabilities, Implementation::new("deadline-test", "1"))
+                .with_protocol_version(ProtocolVersion::V_2025_06_18),
+            Some(Duration::from_secs(3)),
+            Box::new(move |_, _| {
+                let (answer, wait) = oneshot::channel();
+                pending.send(answer).expect("test input listener");
+                async move { wait.await.map_err(Into::into) }.boxed()
+            }),
+        )
+        .await?;
+    let step = test_step_with_client(
+        "browser",
+        AppToolApproval::Prompt,
+        false,
+        "cua_repl",
+        "js",
+        "unified-computer-use@openai-bundled".into(),
+        Arc::new(client),
+    )
+    .await;
+    let prepared = step
+        .step
+        .prepare_call(&McpServerKey::unscoped("cua_repl"), "js")
+        .expect("JS catalog");
+    let request = |ms| {
+        let call = prepared.clone();
+        tokio::spawn(async move { call.call(Some(json!({"timeout_ms":ms})), None, None).await })
+    };
+    let guard = Duration::from_secs(3);
+    let expired = request(250);
+    let late = timeout(guard, replies.recv())
+        .await?
+        .expect("first request");
+    let healthy = request(2000);
+    let timely = timeout(guard, replies.recv())
+        .await?
+        .expect("second request");
+    let error = timeout(guard, expired)
+        .await??
+        .expect_err("held input must expire");
+    assert!(error.to_string().contains("cua_repl/js"), "{error:#}");
+    assert!(late.is_closed(), "expired input still accepts a response");
+    timely
+        .send(ElicitationResponse {
+            action: ElicitationAction::Decline,
+            content: None,
+            meta: None,
+        })
+        .expect("second input remains valid");
+    let result = timeout(guard, healthy).await???;
+    assert_ne!(result.is_error, Some(true));
+    // A running call holds a permit. A queued refresh must acquire every permit,
+    // so subsequent calls cannot reach argument preparation or the transport.
+    let holder =
+        step.tool_catalog
+            .run_with_snapshot(&prepared.catalog_snapshot, |permit| async move {
+                std::future::pending::<()>().await;
+                drop(permit);
+            });
+    tokio::pin!(holder);
+    assert!(futures::poll!(&mut holder).is_pending());
+    let refresh = step.tool_catalog.refresh(
+        || async { Ok((step.step.tools().to_vec(), None, ())) },
+        || Some(()),
+        |_, _, ()| {},
+    );
+    tokio::pin!(refresh);
+    assert!(futures::poll!(&mut refresh).is_pending());
+    let queued_error = timeout(guard, request(100))
+        .await??
+        .expect_err("parked catalog must expire");
+    assert!(
+        queued_error.to_string().contains("cua_repl/js"),
+        "{queued_error:#}"
+    );
+    let calls = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.body_json::<Value>().unwrap()["method"] == "tools/call")
+        .count();
+    assert_eq!(calls, 3, "expired request must not be replayed");
     Ok(())
 }

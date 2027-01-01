@@ -53,10 +53,38 @@ pub type SharedTurnDiffTracker = Arc<Mutex<TurnDiffTracker>>;
 /// Delivery does not finish the call: post-tool hooks can still be cancelled.
 #[derive(Default)]
 pub(crate) struct ToolCallState {
+    pub(crate) browser_deadline: OnceLock<codex_mcp::BrowserCallDeadline>,
     pub(crate) terminal_outcome: OnceLock<ToolCallOutcome>,
     pub(crate) handler_started_at: OnceLock<Instant>,
     pub(crate) delivered_assistant_message: OnceLock<String>,
     pub(crate) invocation: crate::agent::host::InvocationReservation,
+}
+
+/// Capture authority from the issued MCP registration before any wait or hook
+/// rewrite. Display names and model-supplied arguments cannot establish plugin identity.
+pub(crate) fn model_browser_deadline(
+    binding: &codex_mcp::McpBinding,
+    info: Option<&codex_mcp::ToolInfo>,
+    payload: &ToolPayload,
+) -> codex_mcp::BrowserCallDeadline {
+    let (Some(info), ToolPayload::Function { arguments }) = (info, payload) else {
+        return Default::default();
+    };
+    // Avoid parsing ordinary MCP tool inputs a second time.
+    if info.server_name() != "cua_repl" || info.tool.name.as_ref() != "js" {
+        return Default::default();
+    }
+    let arrived = tokio::time::Instant::now();
+    let arguments = serde_json::from_str(arguments).ok();
+    binding
+        .browser_call_deadline(info.server_key(), &info.tool.name, arguments.as_ref())
+        .started_at(arrived)
+}
+
+pub(crate) fn browser_pre_dispatch_error(
+    error: anyhow::Error,
+) -> crate::function_tool::FunctionCallError {
+    crate::function_tool::FunctionCallError::FailedBeforeExecution(format!("{error:#}"))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

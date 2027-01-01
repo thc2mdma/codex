@@ -870,6 +870,12 @@ pub(crate) async fn apply_bespoke_event_handling(
                 .await;
             });
         }
+        EventMsg::ElicitationAbandoned(abandoned) => {
+            thread_state
+                .lock()
+                .await
+                .abandon_elicitation((abandoned.server_name, abandoned.id));
+        }
         EventMsg::ElicitationRequest(request) => {
             let mcp_tool_approval = matches!(
                 &request.request,
@@ -925,13 +931,22 @@ pub(crate) async fn apply_bespoke_event_handling(
             let (pending_request_id, rx) = outgoing
                 .send_request(ServerRequestPayload::McpServerElicitationRequest(params))
                 .await;
-            let responses = thread_state.lock().await.response_tasks.clone();
+            let (responses, withdrawn) = {
+                let mut state = thread_state.lock().await;
+                let withdrawn = state.watch_elicitation(
+                    (request.server_name.clone(), request.id.clone()),
+                    pending_request_id.clone(),
+                );
+                (state.response_tasks.clone(), withdrawn)
+            };
             responses.spawn(async move {
                 on_mcp_server_elicitation_response(
                     request.server_name,
                     request.id,
                     pending_request_id,
                     PendingMcpElicitationResponse {
+                        outgoing,
+                        withdrawn,
                         receiver: rx,
                         user_verification,
                         mcp_tool_approval,
@@ -1797,6 +1812,8 @@ async fn on_request_user_input_response(
 }
 
 struct PendingMcpElicitationResponse {
+    outgoing: ThreadScopedOutgoingMessageSender,
+    withdrawn: tokio_util::sync::CancellationToken,
     receiver: oneshot::Receiver<ClientRequestResult>,
     user_verification: bool,
     mcp_tool_approval: bool,
@@ -1811,9 +1828,22 @@ async fn on_mcp_server_elicitation_response(
     thread_state: Arc<Mutex<ThreadState>>,
     permission_guard: ThreadWatchActiveGuard,
 ) {
-    let response = pending.receiver.await;
-    resolve_server_request_on_thread_listener(&thread_state, pending_request_id).await;
-    drop(permission_guard);
+    let response = finish_prompt(
+        &pending.outgoing,
+        pending.withdrawn.cancelled(),
+        pending_request_id.clone(),
+        pending.receiver,
+        &thread_state,
+        permission_guard,
+    )
+    .await;
+    thread_state.lock().await.finish_elicitation(
+        (server_name.clone(), request_id.clone()),
+        &pending_request_id,
+    );
+    let Some(response) = response else {
+        return;
+    };
     let interrupted = !matches!(&response, Ok(Ok(_)));
     let mut response = if pending.user_verification {
         crate::user_verification_response::from_client_result(response)

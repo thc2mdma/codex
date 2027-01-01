@@ -242,7 +242,12 @@ impl ToolExecutor<ToolInvocation> for McpHandler {
     }
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(self.handle_call(invocation))
+        let deadline = crate::tools::context::model_browser_deadline(
+            &invocation.step_context.mcp,
+            Some(self.tool_info()),
+            &invocation.payload,
+        );
+        Box::pin(self.handle_call(invocation, deadline))
     }
 }
 
@@ -250,11 +255,16 @@ impl McpHandler {
     async fn handle_call(
         &self,
         invocation: ToolInvocation,
+        deadline: codex_mcp::BrowserCallDeadline,
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
-        let prepared_mcp_call = invocation
-            .session
-            .prepare_mcp_call(&self.definition.tool_info)
-            .await;
+        let prepared_mcp_call = deadline
+            .wait(
+                invocation
+                    .session
+                    .prepare_mcp_call(&self.definition.tool_info),
+            )
+            .await
+            .map_err(crate::tools::context::browser_pre_dispatch_error)?;
         let prepared = prepared_mcp_call.as_ref().ok();
         // Use the executed call's binding; a later catalog refresh must not change eligibility.
         let result_metadata_capture_allowed = invocation
@@ -275,9 +285,13 @@ impl McpHandler {
                     .get(call.server_name()),
             )
         });
-        let conversation_history = notify_tool_start(&invocation, mcp_tool.as_ref()).await;
-
-        let originating_call = invocation.originating_call().await;
+        let (conversation_history, originating_call) = deadline
+            .wait(async {
+                let history = notify_tool_start(&invocation, mcp_tool.as_ref()).await;
+                (history, invocation.originating_call().await)
+            })
+            .await
+            .map_err(crate::tools::context::browser_pre_dispatch_error)?;
         let ToolInvocation {
             session,
             step_context,
@@ -365,6 +379,7 @@ impl McpHandler {
             originating_call,
             &self.definition.tool_info,
             prepared_mcp_call,
+            deadline,
             conversation_history,
             self.hook_tool_name(),
             tool_name,
@@ -403,6 +418,14 @@ impl McpHandler {
 }
 
 impl CoreToolRuntime for McpHandler {
+    fn handle_with_browser_deadline(
+        &self,
+        invocation: ToolInvocation,
+        deadline: codex_mcp::BrowserCallDeadline,
+    ) -> codex_tools::ToolExecutorFuture<'_> {
+        Box::pin(self.handle_call(invocation, deadline))
+    }
+
     fn environments_for_input(
         &self,
         invocation: &ToolInvocation,

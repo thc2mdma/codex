@@ -76,6 +76,15 @@ pub(crate) const RESERVED_EXTERNAL_TOOL_NAMES: &[&str] = &["exec_command", "shel
 /// Implementers provide the shared `ToolExecutor` behavior plus optional
 /// core-owned metadata for hooks, telemetry, tool search, and argument diffs.
 pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
+    /// Carries the issuing step's wall-clock deadline into the MCP handler.
+    fn handle_with_browser_deadline(
+        &self,
+        invocation: ToolInvocation,
+        _deadline: codex_mcp::BrowserCallDeadline,
+    ) -> codex_tools::ToolExecutorFuture<'_> {
+        self.handle(invocation)
+    }
+
     /// The handler observes its cancellation token and must finish before dispatch is aborted.
     fn finishes_on_cancellation(&self) -> bool {
         false
@@ -821,6 +830,17 @@ impl ToolRegistry {
             )?;
             &standalone
         };
+        let deadline = call_state
+            .as_ref()
+            .and_then(|state| state.browser_deadline.get().copied())
+            .unwrap_or_else(|| {
+                super::context::model_browser_deadline(
+                    &invocation.step_context.mcp,
+                    self.registered_tool(&invocation.tool_name)
+                        .and_then(|tool| tool.runtime.mcp_tool_info()),
+                    &invocation.payload,
+                )
+            });
         let cancellation_token = invocation.cancellation_token.clone();
         let tool_name = invocation.tool_name.clone();
         let call_id_owned = invocation.call_id.clone();
@@ -844,7 +864,7 @@ impl ToolRegistry {
             .turn_metadata_state
             .sandbox_tags;
 
-        {
+        let count_call = async {
             let mut active = invocation
                 .session
                 .active_turn
@@ -859,7 +879,12 @@ impl ToolRegistry {
                     .await?;
                 turn_state.tool_calls = turn_state.tool_calls.saturating_add(1);
             }
-        }
+            Ok::<_, FunctionCallError>(())
+        };
+        deadline
+            .wait(count_call)
+            .await
+            .map_err(super::context::browser_pre_dispatch_error)??;
 
         let dispatch_trace = ToolDispatchTrace::start(&invocation);
         let registered_tool = match self.registered_tool(&tool_name) {
@@ -945,20 +970,34 @@ impl ToolRegistry {
                 err
             };
         let environments = match tool.live_environment_resolver() {
-            Some(resolve) => resolve(&invocation).await,
+            Some(resolve) => match deadline.wait(resolve(&invocation)).await {
+                Ok(result) => result,
+                Err(error) => Err(super::context::browser_pre_dispatch_error(error)),
+            },
             None => tool.environments_for_input(&invocation),
         };
         invocation.environments = match environments {
             Ok(environments) => environments,
             Err(err) => return Err(fail_before_execution(dispatch_trace, &invocation, err).await),
         };
-        match apply_pre_tool_use(
-            tool.as_ref(),
-            &mut invocation,
-            crate::hook_runtime::PreToolUseContextPolicy::Publish,
+        let hook_session = Arc::clone(&invocation.session);
+        let hook_turn = Arc::clone(&invocation.step_context.turn);
+        let hook_result = crate::hook_runtime::wait_with_browser_hook_cleanup(
+            deadline,
+            &hook_session,
+            &hook_turn,
+            apply_pre_tool_use(
+                tool.as_ref(),
+                &mut invocation,
+                crate::hook_runtime::PreToolUseContextPolicy::Publish,
+            ),
         )
-        .await
-        {
+        .await;
+        match hook_result.unwrap_or_else(|error| {
+            Err(PreToolUseError::Failed(
+                super::context::browser_pre_dispatch_error(error),
+            ))
+        }) {
             Ok(()) => {}
             Err(PreToolUseError::Blocked(message)) => {
                 if tool.is_builtin_control_tool() {
@@ -992,7 +1031,20 @@ impl ToolRegistry {
         }
 
         {
-            let conversation_history = invocation.session.conversation_history_snapshot().await;
+            let conversation_history = match deadline
+                .wait(invocation.session.conversation_history_snapshot())
+                .await
+            {
+                Ok(history) => history,
+                Err(error) => {
+                    return Err(fail_before_execution(
+                        dispatch_trace,
+                        &invocation,
+                        super::context::browser_pre_dispatch_error(error),
+                    )
+                    .await);
+                }
+            };
             tracing::event!(
                 target: "codex_otel.log_only",
                 tracing::Level::INFO,
@@ -1017,7 +1069,10 @@ impl ToolRegistry {
         }
 
         if registered_tool.native_review == NativeReview::Required
-            && let Err(err) = super::review_native_tool_call(&invocation).await
+            && let Err(err) = deadline
+                .wait(super::review_native_tool_call(&invocation))
+                .await
+                .unwrap_or_else(|error| Err(super::context::browser_pre_dispatch_error(error)))
         {
             return Err(fail_before_execution(dispatch_trace, &invocation, err).await);
         }
@@ -1092,7 +1147,14 @@ impl ToolRegistry {
                 log_payload.as_ref(),
                 &tool_result_tags,
                 &extra_trace_fields,
-                || handle_any_tool(registered_tool, invocation.clone(), call_state.as_deref()),
+                || {
+                    handle_any_tool(
+                        registered_tool,
+                        invocation.clone(),
+                        call_state.as_deref(),
+                        deadline,
+                    )
+                },
                 |result| {
                     (
                         result.result.log_output(),
@@ -1220,6 +1282,7 @@ async fn handle_any_tool(
     registered_tool: &RegisteredTool,
     invocation: ToolInvocation,
     call_state: Option<&ToolCallState>,
+    deadline: codex_mcp::BrowserCallDeadline,
 ) -> Result<AnyToolResult, FunctionCallError> {
     let call_id = invocation.call_id.clone();
     let payload = invocation.payload.clone();
@@ -1227,7 +1290,9 @@ async fn handle_any_tool(
         let _ = state.handler_started_at.set(Instant::now());
     }
     let tool = registered_tool.runtime.as_ref();
-    let output = tool.handle(invocation.clone()).await?;
+    let output = tool
+        .handle_with_browser_deadline(invocation.clone(), deadline)
+        .await?;
     let post_tool_use_payload =
         CoreToolRuntime::post_tool_use_payload(tool, &invocation, output.as_ref());
     let result = AnyToolResult {
