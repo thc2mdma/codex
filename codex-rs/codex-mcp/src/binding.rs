@@ -18,6 +18,8 @@ use codex_rmcp_client::TaskProgress;
 use codex_rmcp_client::ToolCallOptions;
 use codex_rmcp_client::ToolCallTimeout;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use futures::FutureExt;
+use futures::future::Either;
 use rmcp::model::ListResourceTemplatesResult;
 use rmcp::model::ListResourcesResult;
 use rmcp::model::PaginatedRequestParams;
@@ -112,6 +114,16 @@ impl McpBinding {
             .get(server)?
             .get(tool)
             .map(PreparedToolInfo::get)
+    }
+
+    /// Uses the issuing catalog's plugin registration even while its client is starting.
+    pub fn browser_call_deadline(
+        &self,
+        server: &McpServerKey,
+        tool: &str,
+        arguments: Option<&JsonValue>,
+    ) -> BrowserCallDeadline {
+        BrowserCallDeadline::from_catalog(&self.config, server, tool, arguments)
     }
 
     /// Binds a model-visible call to the exact client and metadata in this binding.
@@ -455,13 +467,31 @@ impl PreparedMcpCall {
         Ok(self.client.server_supports_sandbox_state_meta_capability)
     }
 
+    /// Capture the browser's wall-clock budget before queuing or preparing its call.
+    pub fn browser_deadline(
+        &self,
+        arguments: Option<&JsonValue>,
+        requested: Option<Duration>,
+    ) -> BrowserCallDeadline {
+        BrowserCallDeadline::new(
+            self.plugin_id(),
+            self.server_name(),
+            &self.tool_info().tool.name,
+            arguments,
+            self.client.tool_timeout,
+            requested,
+        )
+    }
+
     pub async fn call(
         &self,
         arguments: Option<JsonValue>,
         meta: Option<JsonValue>,
         timeout: Option<Duration>,
     ) -> Result<CallToolResult> {
-        self.call_with_preparation(timeout, || async move { Ok((arguments, meta)) })
+        let deadline = self.browser_deadline(arguments.as_ref(), timeout);
+        deadline
+            .run(self.call_with_preparation(timeout, || async move { Ok((arguments, meta)) }))
             .await
     }
 
@@ -582,6 +612,120 @@ impl PreparedMcpCall {
                 "tool call rejected because the catalog changed after `{server_name}/{tool_name}` was prepared"
             ))?
             .map(call_tool_result_from_rmcp)
+    }
+}
+
+/// The ordinary MCP timeout pauses for user input. A suspended browser JS call
+/// has a finite continuation lifetime, so the caller also needs a wall clock.
+#[derive(Clone, Copy, Default)]
+pub struct BrowserCallDeadline(Option<(tokio::time::Instant, Duration)>);
+
+impl BrowserCallDeadline {
+    pub(crate) fn from_catalog(
+        config: &McpConfig,
+        key: &McpServerKey,
+        tool: &str,
+        arguments: Option<&JsonValue>,
+    ) -> Self {
+        let Some(server) = config.mcp_server_catalog.server(key) else {
+            return Self::default();
+        };
+        let plugin = match server.source() {
+            crate::McpServerSource::Plugin(owner)
+            | crate::McpServerSource::SelectedPlugin(owner) => owner.plugin_id(),
+            _ => return Self::default(),
+        };
+        let configured = server
+            .config()
+            .tool_timeout_sec
+            .unwrap_or(crate::rmcp_client::DEFAULT_TOOL_TIMEOUT);
+        Self::new(
+            Some(plugin),
+            key.name(),
+            tool,
+            arguments,
+            Some(configured),
+            None,
+        )
+    }
+
+    pub(crate) fn new(
+        plugin: Option<&str>,
+        server: &str,
+        tool: &str,
+        arguments: Option<&JsonValue>,
+        configured: Option<Duration>,
+        requested: Option<Duration>,
+    ) -> Self {
+        if plugin != Some("unified-computer-use@openai-bundled")
+            || server != "cua_repl"
+            || tool != "js"
+        {
+            return Self(None);
+        }
+        // This is the bundled JS tool's advertised default for an omitted timeout_ms.
+        let millis = arguments
+            .and_then(|args| args.get("timeout_ms"))
+            .and_then(JsonValue::as_u64)
+            .filter(|millis| *millis > 0)
+            .unwrap_or(30_000);
+        let limit = configured
+            .into_iter()
+            .chain(requested)
+            .fold(Duration::from_millis(millis), Duration::min);
+        Self(
+            tokio::time::Instant::now()
+                .checked_add(limit)
+                .map(|at| (at, limit)),
+        )
+    }
+
+    /// Include time spent looking up the thread or resolving a freshly published catalog.
+    pub fn started_at(self, start: tokio::time::Instant) -> Self {
+        Self(self.0.map(|(at, limit)| {
+            (
+                start
+                    .checked_add(limit)
+                    .map_or(at, |earlier| earlier.min(at)),
+                limit,
+            )
+        }))
+    }
+
+    pub fn is_bounded(self) -> bool {
+        self.0.is_some()
+    }
+
+    /// All phases of one browser call share its original expiry. Ordinary MCP
+    /// operations keep their own timeout and execute the original future directly.
+    pub fn wait<T>(self, operation: impl Future<Output = T>) -> impl Future<Output = Result<T>> {
+        let Some((at, limit)) = self.0 else {
+            return Either::Left(operation.map(Ok));
+        };
+        Either::Right(Box::pin(async move {
+            let timed_out = || {
+                codex_rmcp_client::request_timeout_error(
+                    "cua_repl/js (check browser state before retrying)",
+                    limit,
+                )
+            };
+            if tokio::time::Instant::now() >= at {
+                return Err(timed_out());
+            }
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(at) => Err(timed_out()),
+                value = operation => Ok(value),
+            }
+        }))
+    }
+
+    pub fn run<T>(
+        self,
+        operation: impl Future<Output = Result<T>>,
+    ) -> impl Future<Output = Result<T>> {
+        self.wait(operation)
+            .map(|result| result.and_then(std::convert::identity))
     }
 }
 

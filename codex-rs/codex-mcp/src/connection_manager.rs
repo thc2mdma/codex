@@ -1550,6 +1550,23 @@ impl McpConnectionSet {
         }
     }
 
+    pub(crate) fn browser_deadline(
+        &self,
+        key: &McpServerKey,
+        tool: &str,
+        arguments: Option<&serde_json::Value>,
+        requested: Option<Duration>,
+    ) -> crate::BrowserCallDeadline {
+        crate::BrowserCallDeadline::new(
+            self.plugin_id_for_server(key),
+            key.name(),
+            tool,
+            arguments,
+            self.servers.get(key).and_then(|view| view.tool_timeout),
+            requested,
+        )
+    }
+
     pub fn plugin_id_for_server(&self, server_name: &McpServerKey) -> Option<&str> {
         self.tool_plugin_context.plugin_id_for_server(server_name)
     }

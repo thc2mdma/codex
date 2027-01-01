@@ -1962,6 +1962,23 @@ impl CodexThread {
             .await
     }
 
+    pub fn browser_call_deadline(
+        &self,
+        server: &str,
+        environment_id: Option<&str>,
+        tool: &str,
+        arguments: Option<&serde_json::Value>,
+        started: tokio::time::Instant,
+    ) -> codex_mcp::BrowserCallDeadline {
+        self.session.services.mcp_runtime.browser_call_deadline(
+            server,
+            environment_id,
+            tool,
+            arguments,
+            started,
+        )
+    }
+
     pub async fn call_mcp_tool(
         &self,
         server: &str,
@@ -1969,6 +1986,26 @@ impl CodexThread {
         tool: &str,
         arguments: Option<serde_json::Value>,
         meta: Option<serde_json::Value>,
+    ) -> anyhow::Result<CallToolResult> {
+        self.call_mcp_tool_at(
+            server,
+            environment_id,
+            tool,
+            arguments,
+            meta,
+            tokio::time::Instant::now(),
+        )
+        .await
+    }
+
+    pub async fn call_mcp_tool_at(
+        &self,
+        server: &str,
+        environment_id: Option<&str>,
+        tool: &str,
+        arguments: Option<serde_json::Value>,
+        meta: Option<serde_json::Value>,
+        started: tokio::time::Instant,
     ) -> anyhow::Result<CallToolResult> {
         // Direct calls skip the model's per-action approval checks.
         if server == codex_mcp::CODEX_APPS_MCP_SERVER_NAME
@@ -1981,7 +2018,9 @@ impl CodexThread {
                 "Direct app tool calls are unavailable on this thread.".into(),
             ));
         }
-        self.session.refresh_mcp_if_dirty().await;
+        let deadline =
+            self.browser_call_deadline(server, environment_id, tool, arguments.as_ref(), started);
+        deadline.wait(self.session.refresh_mcp_if_dirty()).await?;
         if crate::search_mcp::can_route_to_web_run(
             server,
             tool,
@@ -1994,7 +2033,14 @@ impl CodexThread {
         self.session
             .services
             .mcp_runtime
-            .latest_call_tool_without_attribution(server, environment_id, tool, arguments, meta)
+            .latest_call_tool_without_attribution_at(
+                server,
+                environment_id,
+                tool,
+                arguments,
+                meta,
+                started,
+            )
             .await
     }
 

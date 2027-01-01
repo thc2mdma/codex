@@ -1385,6 +1385,212 @@ impl codex_extension_api::ToolLifecycleContributor for CancelledPatchHook {
     }
 }
 
+struct WaitingBrowserTool {
+    info: codex_mcp::ToolInfo,
+    wait_for_ready: bool,
+    entered: tokio::sync::Notify,
+    calls: AtomicUsize,
+}
+
+impl ToolExecutor<ToolInvocation> for WaitingBrowserTool {
+    fn tool_name(&self) -> ToolName {
+        self.info.canonical_tool_name()
+    }
+    fn spec(&self) -> ToolSpec {
+        test_spec(&self.tool_name())
+    }
+    fn handle(&self, _: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { panic!("expired browser call reached dispatch") })
+    }
+}
+
+impl CoreToolRuntime for WaitingBrowserTool {
+    fn mcp_tool_info(&self) -> Option<&codex_mcp::ToolInfo> {
+        Some(&self.info)
+    }
+    fn wait_until_ready<'a>(&'a self, _: &'a Arc<Session>) -> Option<BoxFuture<'a, ()>> {
+        self.wait_for_ready.then(|| {
+            Box::pin(async {
+                self.entered.notify_one();
+                std::future::pending().await
+            }) as BoxFuture<'a, ()>
+        })
+    }
+}
+
+#[test_case::test_case(true; "readiness")]
+#[test_case::test_case(false; "pre_tool_use")]
+#[tokio::test]
+async fn model_browser_deadline_covers_waits_before_dispatch(
+    wait_for_ready: bool,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    let (session, mut turn, events) =
+        crate::session::tests::make_session_and_context_with_rx().await;
+    let workspace = tempfile::tempdir()?;
+    std::fs::write(
+        workspace.path().join("hooks.json"),
+        serde_json::json!({"hooks": {"PreToolUse": [{
+            "matcher": ".*",
+            "hooks": [{"type": "mcp_tool", "server": "test-hook", "tool": "wait", "input": {}}],
+        }]}})
+        .to_string(),
+    )?;
+    let config_stack = codex_config::ConfigLayerStack::new(
+        vec![codex_config::ConfigLayerEntry::new(
+            codex_config::ConfigLayerSource::User {
+                file: codex_utils_absolute_path::AbsolutePathBuf::try_from(
+                    workspace.path().join("config.toml"),
+                )?,
+                profile: None,
+            },
+            codex_config::TomlValue::Table(Default::default()),
+        )],
+        Default::default(),
+        Default::default(),
+    )?;
+    let (finishes, _observed) = tokio::sync::mpsc::unbounded_channel();
+    let hook = Arc::new(CancelledPatchHook {
+        started: Default::default(),
+        stopped: Default::default(),
+        calls: Default::default(),
+        finishes,
+        cancel_on_allow: None,
+    });
+    let (hooks, _results) = codex_hooks::Hooks::new(
+        codex_hooks::HooksConfig {
+            feature_enabled: true,
+            bypass_hook_trust: true,
+            config_layer_stack: Some(config_stack),
+            ..Default::default()
+        },
+        session.thread_id,
+        hook.clone(),
+    )?;
+    session.services.hooks.store(Arc::new(hooks));
+    Arc::get_mut(&mut turn)
+        .unwrap()
+        .initial_environments
+        .ready_mut(0)
+        .config_mut()
+        .permission_profile = crate::config::PermissionProfileSnapshot::legacy(
+        codex_protocol::models::PermissionProfile::Disabled,
+    );
+    let handler = Arc::new(WaitingBrowserTool {
+        info: serde_json::from_value(serde_json::json!({
+            "server_name":"cua_repl","scoped_environment_id":"browser-environment",
+            "tool_name":"js","tool_namespace":"public_alias",
+            "tool":{"name":"js","inputSchema":{}}
+        }))?,
+        wait_for_ready,
+        entered: Default::default(),
+        calls: Default::default(),
+    });
+    let name = handler.tool_name();
+    let router = Arc::new(crate::tools::router::ToolRouter::from_parts(
+        ToolRegistry::with_handler_for_test(handler.clone()),
+        vec![],
+        codex_protocol::openai_models::ToolMode::Direct,
+        Default::default(),
+        None,
+        None,
+        &[],
+    ));
+    let mut step = StepContext::for_test(turn).with_tool_router_for_test(router);
+    let mut config = step.mcp.config().as_ref().clone();
+    let mut catalog = config.mcp_server_catalog.to_builder();
+    catalog.register(codex_mcp::McpServerRegistration::from_plugin(
+        "cua_repl".into(),
+        codex_mcp::McpPluginAttribution::new(
+            "unified-computer-use@openai-bundled".into(),
+            "Browser".into(),
+        ),
+        0,
+        serde_json::from_value(serde_json::json!({"command":"unused-test-mcp", "environment_id": "browser-environment"}))?,
+    ));
+    config.mcp_server_catalog = catalog.build();
+    assert_eq!(
+        config.mcp_server_catalog.resolve_server_name("cua_repl"),
+        Some(handler.info.server_key()),
+        "advertise the exact scoped key of the winning plugin registration"
+    );
+    Arc::get_mut(&mut step).unwrap().mcp = Arc::new(codex_mcp::McpBinding::empty(Arc::new(config)));
+    let runtime = crate::tools::parallel::ToolCallRuntime::new(
+        session,
+        Arc::clone(&step),
+        Arc::new(tokio::sync::Mutex::new(
+            crate::turn_diff_tracker::TurnDiffTracker::new(),
+        )),
+    );
+    let state = Arc::new(ToolCallState::default());
+    let result = runtime.handle_tool_call_with_source(
+        step,
+        crate::tools::router::ToolCall {
+            tool_name: name,
+            call_id: "model-browser".into(),
+            payload: ToolPayload::Function {
+                arguments: r#"{"code":"0","timeout_ms":30000}"#.to_owned(),
+            },
+            encrypted_function_args: None,
+            native_call: None,
+        },
+        crate::tools::context::ToolCallSource::Direct,
+        Default::default(),
+        Arc::clone(&state),
+    );
+    assert!(
+        state
+            .browser_deadline
+            .get()
+            .is_some_and(|deadline| deadline.is_bounded()),
+        "the model entry must authenticate the browser registration before its first wait"
+    );
+    let entered = if wait_for_ready {
+        &handler.entered
+    } else {
+        &hook.started
+    };
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .context("browser call did not enter the stalled phase")?;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    // The deadline uses virtual time. Terminal hook notifications may use real session I/O.
+    tokio::time::resume();
+    let error = tokio::time::timeout(Duration::from_secs(1), result)
+        .await
+        .context("model call did not finish after the browser deadline")?
+        .err()
+        .expect("browser budget must expire before handler dispatch");
+    assert!(
+        matches!(error, FunctionCallError::FailedBeforeExecution(ref text) if text.contains("cua_repl/js")),
+        "{error:?}"
+    );
+    assert_eq!(handler.calls.load(Ordering::Relaxed), 0);
+    assert!(state.handler_started_at.get().is_none());
+    if !wait_for_ready {
+        assert!(hook.stopped.is_cancelled());
+        let mut started = Vec::new();
+        let mut stopped = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event.msg {
+                EventMsg::HookStarted(event) => started.push(event.run.id),
+                EventMsg::HookCompleted(event)
+                    if event.run.status == codex_protocol::protocol::HookRunStatus::Stopped =>
+                {
+                    stopped.push(event.run.id)
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(started.len(), 1);
+        assert_eq!(started, stopped);
+    }
+    Ok(())
+}
+
 enum PatchCancellationOrder {
     HandlerFirst,
     WatcherFirst,

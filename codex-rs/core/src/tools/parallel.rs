@@ -69,6 +69,7 @@ struct DirectToolTiming {
 enum ToolDispatchError {
     Call(FunctionCallError),
     Aborted(ToolAbort),
+    Deadline(anyhow::Error),
 }
 
 #[derive(Clone, Copy)]
@@ -204,6 +205,13 @@ impl ToolCallRuntime {
             return Either::Left(std::future::ready(Err(err)));
         }
         let registered_tool = step_context.tool_router.registered_tool(&call.tool_name);
+        let deadline = *call_state.browser_deadline.get_or_init(|| {
+            super::context::model_browser_deadline(
+                &step_context.mcp,
+                registered_tool.and_then(|tool| tool.runtime.mcp_tool_info()),
+                &call.payload,
+            )
+        });
         let message_admission = super::user_messaging::admit_code_mode_send(
             &self.session,
             &source,
@@ -334,7 +342,7 @@ impl ToolCallRuntime {
                     return Err(ToolDispatchError::Aborted(ToolAbort::BeforeDispatch));
                 }
                 // Readiness and admission remain cancellable even when the handler must finish.
-                let (guard, admission_started) = async {
+                let admission = async {
                     if let Some(tool_runtime) = tool_runtime
                         && let Some(readiness) = tool_runtime.wait_until_ready(&session)
                     {
@@ -359,8 +367,14 @@ impl ToolCallRuntime {
                     };
                     (guard, admission_started)
                 }
-                .or_cancel_tool(&invocation_cancellation_token)
-                .await?;
+                .or_cancel_tool(&invocation_cancellation_token);
+                let (guard, admission_started) = match deadline.wait(admission).await {
+                    Ok(result) => result?,
+                    Err(error) => {
+                        record_result_ready(&turn.sub_id, &dispatch_tool_name, &dispatch_call_id);
+                        return Err(ToolDispatchError::Deadline(error));
+                    }
+                };
                 // A peer may have exhausted the account while this call waited for its slot.
                 if session
                     .tool_start_denial()
@@ -473,6 +487,12 @@ impl ToolCallRuntime {
             let mut result = match result {
                 Ok(output) => Ok(output),
                 Err(ToolDispatchError::Call(error)) => Err(error),
+                Err(ToolDispatchError::Deadline(error)) => {
+                    if call_state.terminal_outcome.set(ToolCallOutcome::Aborted).is_ok() {
+                        notify_tool_aborted(&abort_session, &abort_turn, &call.call_id, &call.tool_name, abort_source).await;
+                    }
+                    Err(super::context::browser_pre_dispatch_error(error))
+                }
                 Err(ToolDispatchError::Aborted(stop)) => {
                     if call_state.terminal_outcome.set(ToolCallOutcome::Aborted).is_ok() {
                         notify_tool_aborted(

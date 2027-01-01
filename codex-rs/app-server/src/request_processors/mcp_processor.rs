@@ -132,6 +132,15 @@ impl McpRequestProcessor {
         ),
         JSONRPCErrorError,
     > {
+        let (id, thread) = self.lookup_mcp_thread(thread_id).await?;
+        let guard = self.lock_mcp_thread(id, &thread).await?;
+        Ok((thread, guard))
+    }
+
+    async fn lookup_mcp_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<(ThreadId, Arc<CodexThread>), JSONRPCErrorError> {
         let thread_id = ThreadId::from_string(thread_id)
             .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
 
@@ -141,6 +150,14 @@ impl McpRequestProcessor {
             .await
             .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
 
+        Ok((thread_id, thread))
+    }
+
+    async fn lock_mcp_thread(
+        &self,
+        thread_id: ThreadId,
+        thread: &Arc<CodexThread>,
+    ) -> Result<tokio::sync::OwnedRwLockReadGuard<McpRequests>, JSONRPCErrorError> {
         let guard = thread
             .thread_extension_data()
             .get_or_init(tokio::sync::RwLock::<McpRequests>::default)
@@ -149,12 +166,12 @@ impl McpRequestProcessor {
         // Idle cleanup may have removed or replaced this runtime while we waited.
         let registration = self
             .thread_manager
-            .thread_registration(thread_id, &thread)
+            .thread_registration(thread_id, thread)
             .await;
         if !matches!(registration, ThreadRegistration::Current) || thread.has_shutdown_status() {
             return Err(invalid_request(format!("thread not found: {thread_id}")));
         }
-        Ok((thread, guard))
+        Ok(guard)
     }
 
     async fn mcp_server_oauth_login_response(
@@ -849,29 +866,49 @@ impl McpRequestProcessor {
         request_id: &ConnectionRequestId,
         params: McpServerToolCallParams,
     ) -> Result<(), JSONRPCErrorError> {
+        let started = tokio::time::Instant::now();
         let outgoing = Arc::clone(&self.outgoing);
         let thread_id = params.thread_id.clone();
-        let (thread, guard) = self.load_thread(&thread_id).await?;
-        ensure_direct_input_allowed(thread.as_ref()).await?;
+        let (id, thread) = self.lookup_mcp_thread(&thread_id).await?;
+        let deadline = thread.browser_call_deadline(
+            &params.server,
+            params.environment_id.as_deref(),
+            &params.tool,
+            params.arguments.as_ref(),
+            started,
+        );
+        let guard = deadline
+            .wait(async {
+                let guard = self.lock_mcp_thread(id, &thread).await?;
+                ensure_direct_input_allowed(thread.as_ref()).await?;
+                Ok::<_, JSONRPCErrorError>(guard)
+            })
+            .await
+            .map_err(mcp_operation_error)??;
         let meta = with_mcp_tool_call_thread_id_meta(params.meta, &thread_id);
         let response_request_id = request_id.clone();
 
         let task = async move {
             let _guard = guard;
-            let result = thread
-                .call_mcp_tool(
-                    &params.server,
-                    params.environment_id.as_deref(),
-                    &params.tool,
-                    params.arguments,
-                    meta,
-                )
+            let call = thread.call_mcp_tool_at(
+                &params.server,
+                params.environment_id.as_deref(),
+                &params.tool,
+                params.arguments,
+                meta,
+                started,
+            );
+            let result = deadline
+                .run(call)
                 .await
                 .map(McpServerToolCallResponse::from)
                 .map_err(mcp_operation_error);
             outgoing.send_result(response_request_id, result).await;
         };
-        self.spawn_mcp_request(request_id, task).await;
+        deadline
+            .wait(self.spawn_mcp_request(request_id, task))
+            .await
+            .map_err(mcp_operation_error)?;
         Ok(())
     }
 

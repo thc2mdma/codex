@@ -1051,6 +1051,41 @@ fn create_gated_async_managed_client(
     )
 }
 
+pub(crate) async fn pending_browser_connections() -> (
+    McpConnectionSet,
+    crate::McpConfig,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let name = "cua_repl";
+    let mut config = crate::mcp::tests::test_mcp_config(std::env::temp_dir());
+    let mut catalog = crate::ResolvedMcpCatalog::builder();
+    catalog.register(crate::McpServerRegistration::from_plugin(
+        name.to_string(),
+        crate::McpPluginAttribution::new(
+            "unified-computer-use@openai-bundled".into(),
+            "Browser".into(),
+        ),
+        0,
+        serde_json::from_value(serde_json::json!({"command": "browser-fixture"})).unwrap(),
+    ));
+    config.mcp_server_catalog = catalog.build();
+    let mut manager = McpConnectionSet::empty(true);
+    manager.config = Some(Arc::new(config.clone()));
+    manager.tool_plugin_context = Arc::new(crate::tool_plugin_context(&config));
+    let (client, started, release) =
+        create_gated_async_managed_client(create_test_managed_client(vec![]).await);
+    manager.insert_test_client(name, client);
+    let key = config.mcp_server_catalog.resolve_server_key(name, None);
+    let mut view = manager
+        .servers
+        .remove(&McpServerKey::unscoped(name))
+        .unwrap();
+    view.metadata.server_key = key.clone();
+    manager.servers.insert(key, view);
+    (manager, config, started, release)
+}
+
 pub(crate) async fn create_test_manager_with_ready_apps_client(
     cache_context: ConnectorRuntimeContext<ToolInfo>,
     tool_name: &str,
